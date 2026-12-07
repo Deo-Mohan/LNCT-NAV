@@ -80,10 +80,19 @@ const Footer = () => {
 
       <div className="max-w-2xl mx-auto mt-8 pt-6 border-t border-slate-200/30 dark:border-slate-800/30 flex justify-center overflow-hidden">
         <div className="flex gap-6 items-center">
-          {['Privacy', 'Terms', 'Support'].map((item) => (
-            <span key={item} className="text-[9px] font-bold text-slate-400 hover:text-blue-500 cursor-pointer transition-colors uppercase tracking-widest">
-              {item}
-            </span>
+          {[
+            { label: 'Features', to: '/features' },
+            { label: 'Privacy', to: '/privacy' },
+            { label: 'Terms', to: '/terms' },
+            { label: 'Support', to: '/support' },
+          ].map((item) => (
+            <Link
+              key={item.label}
+              to={item.to}
+              className="text-[9px] font-bold text-slate-400 hover:text-blue-500 cursor-pointer transition-colors uppercase tracking-widest"
+            >
+              {item.label}
+            </Link>
           ))}
           <Link to="/developer" className="text-[9px] font-bold text-slate-400 hover:text-blue-500 cursor-pointer transition-colors uppercase tracking-widest">
             Developer

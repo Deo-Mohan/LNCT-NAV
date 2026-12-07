@@ -1053,3 +1053,7 @@
     transform: scaleY(1.2);
   }
 }
+
+.dark-map-tiles {
+  filter: invert(100%) hue-rotate(180deg) brightness(92%) contrast(92%) saturate(60%);
+}

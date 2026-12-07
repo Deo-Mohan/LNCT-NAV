@@ -11,6 +11,8 @@ import { clsx } from 'clsx';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { CAMPUS_PRODUCTION_DATA } from '../data/campusProductionData';
 import MapLayersControl from '../components/MapLayersControl';
+import VectorTileLayer from '../components/VectorTileLayer';
+import VirtualTourModal from '../components/VirtualTourModal';
 import useCampusStore from '../store/useCampusStore';
 import useToastStore from '../store/useToastStore';
 import useThemeStore from '../store/useThemeStore';
@@ -808,6 +810,7 @@ const CampusMap = () => {
   } = useCampusStore();
 
   const [selectedEvent, setSelectedEvent] = useState(null);
+  const [showVirtualTour, setShowVirtualTour] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [userLocation, setUserLocation] = useState(null);
@@ -1182,11 +1185,7 @@ const CampusMap = () => {
         />
         
         {mapLayer === 'street' && (
-          <TileLayer
-            url="https://{s}.basemaps.cartocdn.com/rastertiles/voyager_nolabels/{z}/{x}/{y}{r}.png"
-            maxZoom={22}
-            maxNativeZoom={19}
-          />
+          <VectorTileLayer flavor="light" />
         )}
         {mapLayer === 'vibrant' && (
           <TileLayer
@@ -1203,11 +1202,7 @@ const CampusMap = () => {
           />
         )}
         {mapLayer === 'dark' && (
-          <TileLayer 
-            url="https://{s}.basemaps.cartocdn.com/dark_nolabels/{z}/{x}/{y}{r}.png"
-            maxZoom={22}
-            maxNativeZoom={19}
-          />
+          <VectorTileLayer flavor="dark" />
         )}
 
         {showBoundary && (
@@ -1681,7 +1676,33 @@ const CampusMap = () => {
           showBoundary={showBoundary} 
           setShowBoundary={setShowBoundary} 
         />
+
+        {/* Official 360° Virtual Campus Tour */}
+        <motion.button
+          whileHover={{ scale: 1.05 }}
+          whileTap={{ scale: 0.95 }}
+          onClick={() => setShowVirtualTour(true)}
+          title="360° Virtual Campus Tour"
+          className="h-11 px-3.5 bg-white/90 dark:bg-slate-900/90 backdrop-blur-xl rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xl flex items-center gap-2 text-slate-800 dark:text-white hover:border-blue-500/50 transition-colors"
+        >
+          <Globe size={16} className="text-blue-500" />
+          <span className="text-[11px] font-black tracking-wide">360° TOUR</span>
+        </motion.button>
       </div>
+
+      <VirtualTourModal
+        isOpen={showVirtualTour}
+        onClose={() => setShowVirtualTour(false)}
+        buildings={buildings}
+        onSelectBuilding={(building) => {
+          setSelectedBuilding(building);
+          setShowVirtualTour(false);
+        }}
+        onNavigateBuilding={(building) => {
+          setShowVirtualTour(false);
+          handleStartNavigation(building);
+        }}
+      />
     </div>
   );
 };

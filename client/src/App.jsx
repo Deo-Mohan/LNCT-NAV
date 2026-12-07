@@ -10,6 +10,10 @@ import Admin from './pages/Admin';
 import Developer from './pages/Developer';
 import Events from './pages/Events';
 import Login from './pages/Login';
+import Privacy from './pages/Privacy';
+import Terms from './pages/Terms';
+import Support from './pages/Support';
+import Features from './pages/Features';
 import Navbar from './components/Navbar';
 import PageTransition from './components/PageTransition';
 import Loader from './components/Loader';
@@ -19,6 +23,9 @@ import ReloadPrompt from './components/ReloadPrompt';
 import PermissionModal from './components/PermissionModal';
 import AdminGuard from './components/AdminGuard';
 import useThemeStore from './store/useThemeStore';
+
+const watermarkModules = import.meta.glob('./utils/watermark.js', { eager: true });
+const initInvisibleWatermark = watermarkModules['./utils/watermark.js']?.initInvisibleWatermark;
 
 function AnimatedRoutes() {
   const location = useLocation();
@@ -39,6 +46,10 @@ function AnimatedRoutes() {
         <Route path="/developer" element={<PageTransition><Developer /></PageTransition>} />
         <Route path="/events" element={<PageTransition><Events /></PageTransition>} />
         <Route path="/login" element={<PageTransition><Login /></PageTransition>} />
+        <Route path="/privacy" element={<PageTransition><Privacy /></PageTransition>} />
+        <Route path="/terms" element={<PageTransition><Terms /></PageTransition>} />
+        <Route path="/support" element={<PageTransition><Support /></PageTransition>} />
+        <Route path="/features" element={<PageTransition><Features /></PageTransition>} />
       </Routes>
     </AnimatePresence>
   );
@@ -50,6 +61,7 @@ function App() {
   const { isDark, setTheme } = useThemeStore();
 
   useEffect(() => {
+    if (initInvisibleWatermark) initInvisibleWatermark();
     const isMobile = window.innerWidth < 640;
     
     // Theme Sync

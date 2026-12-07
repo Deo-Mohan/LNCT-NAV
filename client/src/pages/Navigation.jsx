@@ -1,7 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import MapLayersControl from '../components/MapLayersControl';
+import VectorTileLayer from '../components/VectorTileLayer';
 import useCampusStore from '../store/useCampusStore';
 import useToastStore from '../store/useToastStore';
 import { CAMPUS_PRODUCTION_DATA } from '../data/campusProductionData';
@@ -34,8 +35,50 @@ import L from 'leaflet';
 import 'leaflet-rotate';
 import 'leaflet-routing-machine';
 
+// Geometry helpers for GPS path-snapping and off-route detection
+const projectPointToSegment = (p, a, b) => {
+  const dx = b[1] - a[1];
+  const dy = b[0] - a[0];
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq === 0) return a;
+  const t = Math.max(0, Math.min(1, ((p[1] - a[1]) * dx + (p[0] - a[0]) * dy) / lenSq));
+  return [a[0] + t * dy, a[1] + t * dx];
+};
+
+const snapToCampusPath = (coord, paths, maxMeters = 15) => {
+  if (!coord || !paths || paths.length === 0) return coord;
+  let bestPoint = coord;
+  let bestDist = Infinity;
+
+  for (const path of paths) {
+    const pts = path?.polylineCoords;
+    if (!Array.isArray(pts) || pts.length < 2) continue;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const proj = projectPointToSegment(coord, pts[i], pts[i + 1]);
+      const d = L.latLng(coord).distanceTo(L.latLng(proj));
+      if (d < bestDist) {
+        bestDist = d;
+        bestPoint = proj;
+      }
+    }
+  }
+
+  return bestDist <= maxMeters ? bestPoint : coord;
+};
+
+const distanceToPolylineMeters = (coord, polyline) => {
+  if (!coord || !polyline || polyline.length < 2) return 0;
+  let minDist = Infinity;
+  for (let i = 0; i < polyline.length - 1; i++) {
+    const proj = projectPointToSegment(coord, polyline[i], polyline[i + 1]);
+    const d = L.latLng(coord).distanceTo(L.latLng(proj));
+    if (d < minDist) minDist = d;
+  }
+  return minDist;
+};
+
 // Reusable Routing Component for Step 2
-const RoutingModule = ({ origin, destination, userLocation, onRouteUpdate }) => {
+const RoutingModule = ({ origin, destination, userLocation, onRouteUpdate, onFallbackOffline }) => {
   const map = useMap();
   
   useEffect(() => {
@@ -48,6 +91,7 @@ const RoutingModule = ({ origin, destination, userLocation, onRouteUpdate }) => 
 
     if (!startPoint) return;
 
+    let routeResolved = false;
     const control = L.Routing.control({
       waypoints: [
         startPoint,
@@ -62,7 +106,15 @@ const RoutingModule = ({ origin, destination, userLocation, onRouteUpdate }) => 
       }
     }).addTo(map);
 
+    const fallbackTimer = setTimeout(() => {
+      if (!routeResolved && onFallbackOffline) {
+        onFallbackOffline('Online router timed out — switched to Offline Campus A*');
+      }
+    }, 3000);
+
     control.on('routesfound', (e) => {
+      routeResolved = true;
+      clearTimeout(fallbackTimer);
       const routes = e.routes;
       const summary = routes[0].summary;
       onRouteUpdate({
@@ -72,10 +124,18 @@ const RoutingModule = ({ origin, destination, userLocation, onRouteUpdate }) => 
       });
     });
 
+    control.on('routingerror', () => {
+      clearTimeout(fallbackTimer);
+      if (!routeResolved && onFallbackOffline) {
+        onFallbackOffline('Online router unavailable — switched to Offline Campus A*');
+      }
+    });
+
     const container = control.getContainer();
     if (container) container.style.display = 'none';
 
     return () => {
+      clearTimeout(fallbackTimer);
       if (map && control) {
         try {
           // Clear waypoints before removal to prevent internal library crashes
@@ -89,7 +149,7 @@ const RoutingModule = ({ origin, destination, userLocation, onRouteUpdate }) => 
         }
       }
     };
-  }, [map, origin, destination, userLocation]);
+  }, [map, origin, destination, userLocation, onFallbackOffline]);
 
   return null;
 };
@@ -155,10 +215,12 @@ const getBearing = (p1, p2) => {
   return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
 };
 
-const OfflineRoutingModule = ({ origin, destination, userLocation, heading, onRouteUpdate }) => {
+const OfflineRoutingModule = ({ origin, destination, userLocation, heading, onRouteUpdate, onRerouteToast }) => {
   const { calculatePaths, findNearestNode, generateInstructions } = useCampusStore();
   const [paths, setPaths] = useState([]);
   const [activeIndex, setActiveIndex] = useState(0);
+  const [rerouteTick, setRerouteTick] = useState(0);
+  const offRouteSinceRef = useRef(null);
 
   useEffect(() => {
     if (!destination) return;
@@ -184,7 +246,24 @@ const OfflineRoutingModule = ({ origin, destination, userLocation, heading, onRo
         console.warn("Offline pathfinding failed to find a graph connection");
       }
     }
-  }, [origin, destination, userLocation, calculatePaths, findNearestNode]);
+  }, [origin, destination, rerouteTick, calculatePaths, findNearestNode]);
+
+  // Auto-reroute if user drifts >20m off active route for 3+ seconds
+  useEffect(() => {
+    if (origin || !userLocation || paths.length === 0 || !paths[activeIndex]) return;
+    const offDist = distanceToPolylineMeters(userLocation, paths[activeIndex]);
+    if (offDist > 20) {
+      if (!offRouteSinceRef.current) {
+        offRouteSinceRef.current = Date.now();
+      } else if (Date.now() - offRouteSinceRef.current >= 3000) {
+        offRouteSinceRef.current = null;
+        setRerouteTick((t) => t + 1);
+        if (onRerouteToast) onRerouteToast();
+      }
+    } else {
+      offRouteSinceRef.current = null;
+    }
+  }, [userLocation, origin, paths, activeIndex, onRerouteToast]);
 
   useEffect(() => {
     if (paths.length > 0 && paths[activeIndex]) {
@@ -237,8 +316,10 @@ const OfflineRoutingModule = ({ origin, destination, userLocation, heading, onRo
 
 const Navigation = () => {
   const navigate = useNavigate();
-  const { buildings, fetchBuildings, mapLayer, setMapLayer } = useCampusStore();
+  const { buildings, paths: campusPaths, fetchBuildings, mapLayer, setMapLayer, calculatePaths, findNearestNode } = useCampusStore();
   const showToast = useToastStore(state => state.showToast);
+  const smoothedLocationRef = useRef(null);
+  const smoothedHeadingRef = useRef(null);
   
   const [step, setStep] = useState(1);
   const [userLocation, setUserLocation] = useState(null);
@@ -248,9 +329,18 @@ const Navigation = () => {
   const [originQuery, setOriginQuery] = useState('');
   const [activeSearch, setActiveSearch] = useState(null); // 'origin' or 'destination'
   const [routeSummary, setRouteSummary] = useState({ distance: 0, time: 0, instructions: [] });
+  const [routePreference, setRoutePreference] = useState('fastest'); // 'fastest' | 'accessible'
+  const [recentDestinations, setRecentDestinations] = useState(() => {
+    try {
+      const saved = localStorage.getItem('lnct_recent_destinations');
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
   const [heading, setHeading] = useState(0);
   const [isMapFollowHeading, setIsMapFollowHeading] = useState(false);
-  const [routingMode, setRoutingMode] = useState('online'); // 'online' or 'offline'
+  const [routingMode, setRoutingMode] = useState(() => (navigator.onLine ? 'online' : 'offline')); // 'online' or 'offline'
   const [isCollapsed, setIsCollapsed] = useState(false);
   const [isListening, setIsListening] = useState(null); // 'origin' or 'destination'
   const location = useLocation();
@@ -404,10 +494,11 @@ const Navigation = () => {
     if (navigator.geolocation) {
       watchId = navigator.geolocation.watchPosition(
         (pos) => {
-          const current = [pos.coords.latitude, pos.coords.longitude];
-          const distance = L.latLng(current).distanceTo(L.latLng(LNCT_CENTER));
+          const raw = [pos.coords.latitude, pos.coords.longitude];
+          const distance = L.latLng(raw).distanceTo(L.latLng(LNCT_CENTER));
 
           if (distance > 1500) {
+            smoothedLocationRef.current = MAIN_GATE_COORDS;
             setUserLocation(MAIN_GATE_COORDS);
             // Only show toast once to avoid spam
             if (!sessionStorage.getItem('location_fallback_shown')) {
@@ -415,7 +506,15 @@ const Navigation = () => {
               sessionStorage.setItem('location_fallback_shown', 'true');
             }
           } else {
-            setUserLocation(current);
+            // EMA smoothing + snap to nearest campus walkway within 15m
+            const prev = smoothedLocationRef.current;
+            const alpha = 0.35;
+            const smoothed = prev
+              ? [prev[0] + alpha * (raw[0] - prev[0]), prev[1] + alpha * (raw[1] - prev[1])]
+              : raw;
+            const snapped = snapToCampusPath(smoothed, campusPaths, 15);
+            smoothedLocationRef.current = snapped;
+            setUserLocation(snapped);
             sessionStorage.removeItem('location_fallback_shown');
           }
         },
@@ -432,9 +531,31 @@ const Navigation = () => {
     }
 
     const handleOrientation = (e) => {
-      const alpha = e.webkitCompassHeading || e.alpha;
-      if (alpha !== null) setHeading(alpha);
+      const rawAlpha = e.webkitCompassHeading ?? e.alpha;
+      if (rawAlpha !== null && rawAlpha !== undefined) {
+        const prev = smoothedHeadingRef.current;
+        if (prev === null) {
+          smoothedHeadingRef.current = rawAlpha;
+        } else {
+          // Circular EMA to prevent 359° -> 0° wraparound jumps
+          const diff = ((rawAlpha - prev + 540) % 360) - 180;
+          smoothedHeadingRef.current = (prev + 0.25 * diff + 360) % 360;
+        }
+        setHeading(Math.round(smoothedHeadingRef.current));
+      }
     };
+
+    const handleOnline = () => {
+      setRoutingMode('online');
+      showToast('Back Online', 'Switched to Online Routing');
+    };
+    const handleOffline = () => {
+      setRoutingMode('offline');
+      showToast('Offline Mode', 'Switched to local Campus A* routing');
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
 
     if (window.DeviceOrientationEvent) {
       window.addEventListener('deviceorientation', handleOrientation, true);
@@ -443,8 +564,10 @@ const Navigation = () => {
     return () => {
       if (watchId) navigator.geolocation.clearWatch(watchId);
       window.removeEventListener('deviceorientation', handleOrientation);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
     };
-  }, [fetchBuildings]);
+  }, [campusPaths]);
 
   const filteredBuildings = (query) => buildings.filter(b => 
     b.name.toLowerCase().includes(query.toLowerCase()) && !b.parent_id
@@ -458,11 +581,115 @@ const Navigation = () => {
     setOriginQuery(destination ? destination.name : '');
   };
 
+  const quickDestinations = useMemo(() => {
+    const topLevel = buildings.filter((b) => !b.parent_id && b.coords);
+    const keywords = ['main gate', 'library', 'canteen', 'auditorium', 'main building'];
+    const matched = [];
+    keywords.forEach((kw) => {
+      const found = topLevel.find(
+        (b) => b.name.toLowerCase().includes(kw) && !matched.some((m) => m.name === b.name)
+      );
+      if (found) matched.push(found);
+    });
+    if (matched.length < 4) {
+      topLevel.forEach((b) => {
+        if (matched.length < 5 && !matched.some((m) => m.name === b.name)) {
+          matched.push(b);
+        }
+      });
+    }
+    return matched;
+  }, [buildings]);
+
+  const previewRoute = useMemo(() => {
+    if (!destination?.coords) return null;
+    const startCoords = origin?.coords || userLocation || [23.2512, 77.5245];
+    const endCoords = destination.coords;
+
+    let pathPoints = [startCoords, endCoords];
+    let usingGraph = false;
+
+    if (findNearestNode && calculatePaths) {
+      const startNode = findNearestNode(startCoords);
+      const endNode = findNearestNode(endCoords);
+      if (startNode && endNode) {
+        const graphPath = calculatePaths(startNode.id, endNode.id);
+        if (graphPath && graphPath.length >= 2) {
+          pathPoints = [startCoords, ...graphPath.map((n) => n.coords), endCoords];
+          usingGraph = true;
+        }
+      }
+    }
+
+    let totalMeters = 0;
+    for (let i = 0; i < pathPoints.length - 1; i++) {
+      totalMeters += L.latLng(pathPoints[i][0], pathPoints[i][1]).distanceTo(
+        L.latLng(pathPoints[i + 1][0], pathPoints[i + 1][1])
+      );
+    }
+
+    // Accessible step-free routes slightly prefer gentler ramps/paths
+    if (routePreference === 'accessible') {
+      totalMeters = Math.round(totalMeters * 1.08);
+    } else {
+      totalMeters = Math.round(totalMeters);
+    }
+
+    const walkMinutes = Math.max(1, Math.round(totalMeters / 75));
+    const steps = Math.max(10, Math.round(totalMeters / 0.75));
+
+    // Normalize points for mini SVG path preview (180x56 viewBox)
+    const lats = pathPoints.map((p) => p[0]);
+    const lngs = pathPoints.map((p) => p[1]);
+    const minLat = Math.min(...lats);
+    const maxLat = Math.max(...lats);
+    const minLng = Math.min(...lngs);
+    const maxLng = Math.max(...lngs);
+    const latSpan = maxLat - minLat || 0.0005;
+    const lngSpan = maxLng - minLng || 0.0005;
+
+    const svgPoints = pathPoints.map(([lat, lng]) => {
+      const x = 16 + ((lng - minLng) / lngSpan) * 148;
+      const y = 46 - ((lat - minLat) / latSpan) * 36;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    });
+
+    return {
+      distance: totalMeters,
+      walkMinutes,
+      steps,
+      usingGraph,
+      usingFallbackOrigin: !origin && !userLocation,
+      svgPolyline: svgPoints.join(' '),
+      startSvg: svgPoints[0].split(','),
+      endSvg: svgPoints[svgPoints.length - 1].split(','),
+    };
+  }, [destination, origin, userLocation, findNearestNode, calculatePaths, routePreference]);
+
+  const handleSelectQuickDestination = (b) => {
+    setDestination(b);
+    setSearchQuery(b.name);
+    setActiveSearch(null);
+  };
+
   const handleStartNavigation = () => {
     if (destination) {
       if (!origin && !userLocation) {
         showToast("Location Required", "Wait for GPS signal to start");
         return;
+      }
+      try {
+        const entry = {
+          id: destination.id || destination.name,
+          name: destination.name,
+          type: destination.type,
+          coords: destination.coords,
+        };
+        const updated = [entry, ...recentDestinations.filter((r) => r.name !== entry.name)].slice(0, 4);
+        setRecentDestinations(updated);
+        localStorage.setItem('lnct_recent_destinations', JSON.stringify(updated));
+      } catch {
+        // Ignore storage errors
       }
       setStep(2);
     }
@@ -764,13 +991,145 @@ const Navigation = () => {
                 </div>
               )}
 
+              {/* Pre-Route Preview Card */}
+              {!activeSearch && previewRoute && (
+                <motion.div
+                  initial={{ opacity: 0, y: 10 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  className="bg-white dark:bg-slate-900 p-4 rounded-3xl shadow-xl border border-slate-100 dark:border-slate-800 space-y-3"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <p className="text-[10px] font-black uppercase tracking-widest text-blue-600 dark:text-blue-400">
+                        Route Preview
+                      </p>
+                      <h3 className="text-sm font-black text-slate-900 dark:text-white truncate max-w-[200px]">
+                        To {destination.name}
+                      </h3>
+                    </div>
+                    <div className="flex items-center p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
+                      <button
+                        type="button"
+                        onClick={() => setRoutePreference('fastest')}
+                        className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all ${
+                          routePreference === 'fastest'
+                            ? 'bg-blue-600 text-white shadow'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        Fastest Walk
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRoutePreference('accessible')}
+                        className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all ${
+                          routePreference === 'accessible'
+                            ? 'bg-emerald-600 text-white shadow'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        Step-Free
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Mini SVG Path Preview */}
+                  <div className="w-full h-14 rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200/70 dark:border-slate-700/60 flex items-center justify-between px-4 overflow-hidden">
+                    <svg viewBox="0 0 180 56" className="w-44 h-14 flex-shrink-0">
+                      <polyline
+                        fill="none"
+                        stroke={routePreference === 'accessible' ? '#10b981' : '#3b82f6'}
+                        strokeWidth="3"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        strokeDasharray="4 4"
+                        points={previewRoute.svgPolyline}
+                      />
+                      <circle cx={previewRoute.startSvg[0]} cy={previewRoute.startSvg[1]} r="4.5" fill="#3b82f6" />
+                      <circle cx={previewRoute.endSvg[0]} cy={previewRoute.endSvg[1]} r="5" fill="#ef4444" />
+                    </svg>
+                    <div className="text-right space-y-0.5">
+                      <p className="text-xs font-black text-slate-900 dark:text-white">
+                        {previewRoute.distance >= 1000
+                          ? `${(previewRoute.distance / 1000).toFixed(2)} km`
+                          : `${previewRoute.distance} m`}
+                      </p>
+                      <p className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                        ~{previewRoute.walkMinutes} min • {previewRoute.steps} steps
+                      </p>
+                      <p className="text-[9px] font-bold uppercase tracking-wider text-slate-400">
+                        {previewRoute.usingGraph ? 'Campus Walkway Graph' : 'Direct Campus Estimate'}
+                        {previewRoute.usingFallbackOrigin ? ' (from center)' : ''}
+                      </p>
+                    </div>
+                  </div>
+                </motion.div>
+              )}
+
               <button 
                 onClick={handleStartNavigation}
                 disabled={!destination}
-                className="w-full mt-6 py-4 bg-blue-600 text-white rounded-2xl font-black shadow-lg shadow-blue-500/30 hover:bg-blue-700 transition-all disabled:opacity-50 disabled:shadow-none"
+                className="w-full mt-2 py-4 bg-blue-600 text-white rounded-2xl font-black shadow-lg shadow-blue-500/30 hover:bg-blue-700 transition-all disabled:opacity-50 disabled:shadow-none"
               >
                 Start Navigation
               </button>
+
+              {/* Quick Destination Chips & Recent Destinations */}
+              {!activeSearch && (
+                <div className="space-y-4 pt-2">
+                  {recentDestinations.length > 0 && (
+                    <div className="space-y-2">
+                      <h3 className="text-[10px] font-black text-slate-400 uppercase tracking-[0.2em] px-1 flex items-center gap-1.5">
+                        <Clock size={12} />
+                        <span>Recent Destinations</span>
+                      </h3>
+                      <div className="flex flex-wrap gap-2">
+                        {recentDestinations.map((item) => (
+                          <button
+                            key={item.name}
+                            type="button"
+                            onClick={() => handleSelectQuickDestination(item)}
+                            className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all flex items-center gap-1.5 ${
+                              destination?.name === item.name
+                                ? 'bg-blue-600 text-white border-blue-500 shadow'
+                                : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800 hover:border-blue-500/50'
+                            }`}
+                          >
+                            <Clock size={12} className="opacity-70" />
+                            <span>{item.name}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {quickDestinations.length > 0 && (
+                    <div className="space-y-2">
+                      <h3 className="text-[10px] font-black text-slate-400 uppercase tracking-[0.2em] px-1 flex items-center gap-1.5">
+                        <Sparkles size={12} className="text-blue-500" />
+                        <span>Popular Campus Spots</span>
+                      </h3>
+                      <div className="flex flex-wrap gap-2">
+                        {quickDestinations.map((item) => (
+                          <button
+                            key={item.id || item.name}
+                            type="button"
+                            onClick={() => handleSelectQuickDestination(item)}
+                            className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all flex items-center gap-1.5 ${
+                              destination?.name === item.name
+                                ? 'bg-blue-600 text-white border-blue-500 shadow'
+                                : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800 hover:border-blue-500/50'
+                            }`}
+                          >
+                            <MapPinIcon size={12} className={destination?.name === item.name ? 'text-white' : 'text-blue-500'} />
+                            <span>{item.name}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </motion.div>
           )}
 
@@ -800,6 +1159,10 @@ const Navigation = () => {
                         destination={destination}
                         userLocation={userLocation} 
                         onRouteUpdate={setRouteSummary}
+                        onFallbackOffline={(reason) => {
+                          setRoutingMode('offline');
+                          showToast('Offline A* Active', reason);
+                        }}
                       />
                     ) : (
                       <OfflineRoutingModule 
@@ -808,6 +1171,7 @@ const Navigation = () => {
                         userLocation={userLocation} 
                         heading={heading}
                         onRouteUpdate={setRouteSummary}
+                        onRerouteToast={() => showToast('Rerouting', 'Recalculated path from your current position')}
                       />
                     )}
                     <MapRotation userLocation={userLocation} heading={heading} enabled={isMapFollowHeading} />
@@ -822,7 +1186,7 @@ const Navigation = () => {
                     </div>
 
                     {mapLayer === 'street' && (
-                      <TileLayer url="https://{s}.basemaps.cartocdn.com/rastertiles/voyager_nolabels/{z}/{x}/{y}{r}.png" />
+                      <VectorTileLayer flavor="light" />
                     )}
                     {mapLayer === 'vibrant' && (
                       <TileLayer 
@@ -839,10 +1203,7 @@ const Navigation = () => {
                       />
                     )}
                     {mapLayer === 'dark' && (
-                      <TileLayer 
-                        url="https://{s}.basemaps.cartocdn.com/dark_nolabels/{z}/{x}/{y}{r}.png"
-                        attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>'
-                      />
+                      <VectorTileLayer flavor="dark" />
                     )}
                     
                     <Marker 

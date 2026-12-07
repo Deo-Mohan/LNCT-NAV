@@ -1,16 +1,22 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { motion } from 'framer-motion';
-import { MapPin, Search, Navigation, ArrowRight, Sun, Cloud, CloudRain, CloudLightning, Moon } from 'lucide-react';
-import { Link } from 'react-router-dom';
+import { MapPin, Search, Navigation, ArrowRight, Sun, Cloud, CloudRain, CloudLightning, Moon, Globe } from 'lucide-react';
+import { Link, useNavigate } from 'react-router-dom';
 import Footer from '../components/Footer';
+import VirtualTourModal from '../components/VirtualTourModal';
 import logo from '../assets/lnct logo.png';
 import useCampusStore from '../store/useCampusStore';
 
 const Home = () => {
-  const { weather, fetchWeather } = useCampusStore();
+  const navigate = useNavigate();
+  const { weather, fetchWeather, buildings, fetchBuildings } = useCampusStore();
+  const [showVirtualTour, setShowVirtualTour] = useState(false);
 
   React.useEffect(() => {
     fetchWeather();
+    if (!buildings || buildings.length === 0) {
+      fetchBuildings();
+    }
   }, []);
 
   const getWeatherIcon = () => {
@@ -135,7 +141,7 @@ const Home = () => {
           </p>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 mt-12 max-w-4xl mx-auto w-full px-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mt-12 max-w-5xl mx-auto w-full px-4">
           <Link to="/map" className="w-full h-full">
             <motion.div 
               whileTap={{ scale: 0.98 }}
@@ -172,7 +178,7 @@ const Home = () => {
             </motion.div>
           </Link>
 
-          <Link to="/events" className="w-full h-full sm:col-span-2 lg:col-span-1">
+          <Link to="/events" className="w-full h-full">
             <motion.div 
               whileTap={{ scale: 0.98 }}
               className="h-full p-6 bg-white/40 dark:bg-slate-900/40 backdrop-blur-md rounded-2xl border border-white/20 dark:border-white/10 shadow-xl hover:shadow-2xl transition-all group flex flex-col justify-between"
@@ -189,6 +195,28 @@ const Home = () => {
               </div>
             </motion.div>
           </Link>
+
+          <button
+            type="button"
+            onClick={() => setShowVirtualTour(true)}
+            className="w-full h-full text-left"
+          >
+            <motion.div 
+              whileTap={{ scale: 0.98 }}
+              className="h-full p-6 bg-white/40 dark:bg-slate-900/40 backdrop-blur-md rounded-2xl border border-white/20 dark:border-white/10 shadow-xl hover:shadow-2xl transition-all group flex flex-col justify-between"
+            >
+              <div className="flex items-center gap-4">
+                <div className="p-3 bg-emerald-600 text-white sm:bg-emerald-100/50 sm:dark:bg-emerald-900/30 sm:text-emerald-600 sm:group-hover:bg-emerald-600 sm:group-hover:text-white transition-colors rounded-xl backdrop-blur-sm">
+                  <Globe size={24} />
+                </div>
+                <div className="text-left flex-1">
+                  <h3 className="font-bold text-slate-900 dark:text-white">360° Tour</h3>
+                  <p className="text-sm text-slate-500 dark:text-slate-400">Virtual walkthrough</p>
+                </div>
+                <ArrowRight className="text-emerald-600 sm:text-slate-300 sm:group-hover:text-emerald-600 transition-colors" size={20} />
+              </div>
+            </motion.div>
+          </button>
         </div>
 
         <div className="pt-8 flex flex-wrap justify-center gap-6">
@@ -208,6 +236,20 @@ const Home = () => {
       </motion.div>
 
       <Footer />
+
+      <VirtualTourModal
+        isOpen={showVirtualTour}
+        onClose={() => setShowVirtualTour(false)}
+        buildings={buildings}
+        onSelectBuilding={(building) => {
+          setShowVirtualTour(false);
+          navigate(`/map?building=${encodeURIComponent(building.name)}`);
+        }}
+        onNavigateBuilding={(building) => {
+          setShowVirtualTour(false);
+          navigate(`/navigate?to=${encodeURIComponent(building.name)}`);
+        }}
+      />
     </div>
   );
 };
