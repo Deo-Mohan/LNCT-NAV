@@ -1,11 +1,11 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, lazy, Suspense } from 'react';
 import { MapContainer, TileLayer, Marker, Popup, Polygon, Polyline, useMap, useMapEvents, LayersControl } from 'react-leaflet';
 import MarkerClusterGroup from 'react-leaflet-cluster';
 import 'leaflet.markercluster/dist/MarkerCluster.css';
 import 'leaflet.markercluster/dist/MarkerCluster.Default.css';
 import L from 'leaflet';
 import 'leaflet-routing-machine';
-import { Search, Navigation, LocateFixed, Layers, Info, ArrowLeft, X, Plus, Minus, Globe, Map, Check, MapPin, Volume2, VolumeX, Moon, Coffee, Home, Book, Trophy, PenTool, Sparkles, Mountain, Filter, Clock, Link2, User, Phone, MessageCircle } from 'lucide-react';
+import { Search, Navigation, LocateFixed, Layers, Info, ArrowLeft, X, Plus, Minus, Globe, Map, Check, MapPin, Volume2, VolumeX, Moon, Coffee, Home, Book, Trophy, PenTool, Sparkles, Mountain, Filter, Clock, Link2, User, Phone, MessageCircle, Box, Orbit } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { clsx } from 'clsx';
 import { useNavigate, useLocation } from 'react-router-dom';
@@ -13,6 +13,7 @@ import { CAMPUS_PRODUCTION_DATA } from '../data/campusProductionData';
 import MapLayersControl from '../components/MapLayersControl';
 import VectorTileLayer from '../components/VectorTileLayer';
 import VirtualTourModal from '../components/VirtualTourModal';
+const Campus3DView = lazy(() => import('../components/Campus3DView'));
 import useCampusStore from '../store/useCampusStore';
 import useToastStore from '../store/useToastStore';
 import useThemeStore from '../store/useThemeStore';
@@ -806,11 +807,13 @@ const CampusMap = () => {
     events,
     fetchEvents,
     mapLayer,
-    setMapLayer
+    setMapLayer,
+    paths
   } = useCampusStore();
 
   const [selectedEvent, setSelectedEvent] = useState(null);
   const [showVirtualTour, setShowVirtualTour] = useState(false);
+  const [is3DMode, setIs3DMode] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [userLocation, setUserLocation] = useState(null);
@@ -1121,6 +1124,28 @@ const CampusMap = () => {
       </div>
 
       {/* Map Content */}
+      {is3DMode ? (
+        <Suspense
+          fallback={
+            <div className="w-full h-full flex items-center justify-center bg-slate-950 text-cyan-400 text-sm font-bold">
+              Loading 3D Campus Engine...
+            </div>
+          }
+        >
+          <Campus3DView
+            buildings={buildings}
+            paths={paths || []}
+            events={events || []}
+            boundary={CAMPUS_BOUNDARY}
+            showBoundary={showBoundary}
+            center={LNCT_CENTER}
+            selectedBuilding={selectedBuilding}
+            onSelectBuilding={setSelectedBuilding}
+            isDark={isDark}
+            mapLayer={mapLayer}
+          />
+        </Suspense>
+      ) : (
       <MapContainer 
         center={LNCT_CENTER} 
         zoom={17} 
@@ -1229,7 +1254,7 @@ const CampusMap = () => {
           showCoverageOnHover={false}
           iconCreateFunction={createClusterIcon}
         >
-          {useMemo(() => buildings.map((building) => {
+          {buildings.map((building) => {
             if (!building?.coords || !building.coords[0]) return null;
             
             // LAZY LOAD: Only render if inside or near viewport
@@ -1310,11 +1335,11 @@ const CampusMap = () => {
                 )}
               </Marker>
             );
-          }), [buildings, selectedBuilding, zoom, mapCenter, isMobile])}
+          })}
         </MarkerClusterGroup>
 
         {/* Render Polygons separately from clusters */}
-        {useMemo(() => buildings.map((building) => {
+        {buildings.map((building) => {
           if (!building?.polygonCoords || !building?.coords || !building.coords[0]) return null;
           
           // LAZY LOAD: Only render polygons in viewport
@@ -1388,7 +1413,7 @@ const CampusMap = () => {
               }}
             />
           );
-        }), [buildings, selectedBuilding])}
+        })}
 
         {/* Large Background Branding Label - North of Campus */}
         <Marker 
@@ -1450,6 +1475,7 @@ const CampusMap = () => {
         />
         <RecenterHandler center={LNCT_CENTER} />
       </MapContainer>
+      )}
 
       <AnimatePresence>
         {selectedEvent && (
@@ -1683,10 +1709,27 @@ const CampusMap = () => {
           whileTap={{ scale: 0.95 }}
           onClick={() => setShowVirtualTour(true)}
           title="360° Virtual Campus Tour"
-          className="h-11 px-3.5 bg-white/90 dark:bg-slate-900/90 backdrop-blur-xl rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xl flex items-center gap-2 text-slate-800 dark:text-white hover:border-blue-500/50 transition-colors"
+          className="h-10 px-3 bg-white/90 dark:bg-slate-900/90 backdrop-blur-xl rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xl flex items-center gap-1.5 text-slate-800 dark:text-white hover:border-blue-500/50 transition-colors"
         >
-          <Globe size={16} className="text-blue-500" />
-          <span className="text-[11px] font-black tracking-wide">360° TOUR</span>
+          <Orbit size={15} className="text-blue-500" />
+          <span className="text-[11px] font-black tracking-wide">360°</span>
+        </motion.button>
+
+        {/* 3D Campus View Toggle */}
+        <motion.button
+          whileHover={{ scale: 1.05 }}
+          whileTap={{ scale: 0.95 }}
+          onClick={() => setIs3DMode((prev) => !prev)}
+          title={is3DMode ? 'Switch to 2D Map' : 'Switch to 3D Campus View'}
+          className={clsx(
+            'h-10 px-3 backdrop-blur-xl rounded-2xl border shadow-xl flex items-center gap-1.5 transition-colors',
+            is3DMode
+              ? 'bg-cyan-500 text-slate-950 border-cyan-300'
+              : 'bg-white/90 dark:bg-slate-900/90 border-slate-200 dark:border-slate-800 text-slate-800 dark:text-white hover:border-cyan-500/50'
+          )}
+        >
+          <Box size={15} className={is3DMode ? 'text-slate-950' : 'text-cyan-500'} />
+          <span className="text-[11px] font-black tracking-wide">{is3DMode ? '2D' : '3D'}</span>
         </motion.button>
       </div>
 
