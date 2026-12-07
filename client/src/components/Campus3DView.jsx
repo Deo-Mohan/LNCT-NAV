@@ -120,9 +120,111 @@ function getTimeOfDayLight(isDark) {
   return { anchor: 'viewport', color: '#fed7aa', intensity: 0.48, position: [1.5, 260, 55] };
 }
 
+function getPolygonDimensionsMeters(ring) {
+  if (!Array.isArray(ring) || ring.length < 3) return { width: 12, depth: 12 };
+  let minLng = Infinity, maxLng = -Infinity, minLat = Infinity, maxLat = -Infinity;
+  for (const [lng, lat] of ring) {
+    if (lng < minLng) minLng = lng;
+    if (lng > maxLng) maxLng = lng;
+    if (lat < minLat) minLat = lat;
+    if (lat > maxLat) maxLat = lat;
+  }
+  const midLat = (minLat + maxLat) / 2;
+  const width = (maxLng - minLng) * 111320 * Math.cos((midLat * Math.PI) / 180);
+  const depth = (maxLat - minLat) * 111320;
+  return { width, depth };
+}
+
+function createRotatedRectPolygon(centerLng, centerLat, wMeters, hMeters, offsetX, offsetY, angleDeg) {
+  const rad = (angleDeg * Math.PI) / 180;
+  const cosA = Math.cos(rad);
+  const sinA = Math.sin(rad);
+  const cosLat = Math.cos((centerLat * Math.PI) / 180);
+  const hw = wMeters / 2;
+  const hh = hMeters / 2;
+  const corners = [
+    [-hw, -hh],
+    [hw, -hh],
+    [hw, hh],
+    [-hw, hh],
+    [-hw, -hh],
+  ];
+  return [
+    corners.map(([lx, ly]) => {
+      const gx = offsetX + lx * cosA - ly * sinA;
+      const gy = offsetY + lx * sinA + ly * cosA;
+      return [centerLng + gx / (111320 * cosLat), centerLat + gy / 111320];
+    }),
+  ];
+}
+
+function buildHostelHExtrusions(centerLng, centerLat, roofTop, ring, angleDeg) {
+  const { width, depth } = getPolygonDimensionsMeters(ring);
+  const size = Math.max(3.2, Math.min(7.5, Math.min(width, depth) * 0.42));
+  const stroke = size * 0.22;
+  const rad = (angleDeg * Math.PI) / 180;
+  const cosA = Math.cos(rad);
+  const sinA = Math.sin(rad);
+  const barOffset = (size - stroke) / 2;
+
+  const bars = [
+    // Left vertical bar of H
+    { ox: -barOffset * cosA, oy: -barOffset * sinA, w: stroke, h: size },
+    // Right vertical bar of H
+    { ox: barOffset * cosA, oy: barOffset * sinA, w: stroke, h: size },
+    // Center horizontal crossbar of H
+    { ox: 0, oy: 0, w: size - stroke * 0.5, h: stroke },
+  ];
+
+  return bars.map((bar) => ({
+    type: 'Feature',
+    properties: {
+      base: roofTop,
+      height: roofTop + 0.14,
+    },
+    geometry: {
+      type: 'Polygon',
+      coordinates: createRotatedRectPolygon(centerLng, centerLat, bar.w, bar.h, bar.ox, bar.oy, angleDeg),
+    },
+  }));
+}
+
+function getLongestEdgeAngleDeg(ring) {
+  if (!Array.isArray(ring) || ring.length < 2) return 0;
+  let maxLenSq = 0;
+  let bestAngle = 0;
+  for (let i = 0; i < ring.length - 1; i++) {
+    const dx = ring[i + 1][0] - ring[i][0];
+    const dy = ring[i + 1][1] - ring[i][1];
+    const lenSq = dx * dx + dy * dy;
+    if (lenSq > maxLenSq) {
+      maxLenSq = lenSq;
+      // MapLibre icon-rotate is clockwise degrees from north/up; screen Y is inverted vs lat
+      bestAngle = (Math.atan2(-dy, dx) * 180) / Math.PI;
+    }
+  }
+  // Keep text upright (avoid upside-down text)
+  if (bestAngle > 90) bestAngle -= 180;
+  if (bestAngle < -90) bestAngle += 180;
+  return bestAngle;
+}
+
+function getRingCentroid(ring) {
+  if (!Array.isArray(ring) || ring.length === 0) return null;
+  let sumLng = 0;
+  let sumLat = 0;
+  for (let i = 0; i < ring.length; i++) {
+    sumLng += ring[i][0];
+    sumLat += ring[i][1];
+  }
+  return [sumLng / ring.length, sumLat / ring.length];
+}
+
 function buildCustomBuildingsGeoJSON(buildings = []) {
   const buildingFeatures = [];
   const groundFeatures = [];
+  const spireFeatures = [];
+  const hostelLabelFeatures = [];
 
   const flatTypes = ['ground', 'sports', 'garden', 'park', 'gate', 'parking', 'entrance'];
 
@@ -152,7 +254,9 @@ function buildCustomBuildingsGeoJSON(buildings = []) {
         geometry: { type: 'Polygon', coordinates: [ring] },
       });
     } else {
-      const floors = Number(b.floors) || (lowerName.includes('main') ? 4 : 3);
+      const isTemple = lowerName.includes('temple') || lowerName.includes('mandir') || lowerType.includes('temple');
+      const isHostel = lowerName.includes('hostel') || lowerType.includes('hostel');
+      const floors = Number(b.floors) || (lowerName.includes('main') ? 4 : isTemple ? 2 : 3);
       const height = Math.max(10, Math.min(28, floors * 4.5));
       buildingFeatures.push({
         type: 'Feature',
@@ -164,12 +268,52 @@ function buildCustomBuildingsGeoJSON(buildings = []) {
         },
         geometry: { type: 'Polygon', coordinates: [ring] },
       });
+
+      if (isHostel) {
+        const center = getRingCentroid(ring) || (Array.isArray(b.coords) ? [b.coords[1], b.coords[0]] : null);
+        if (center) {
+          const angle = getLongestEdgeAngleDeg(ring);
+          hostelLabelFeatures.push(...buildHostelHExtrusions(center[0], center[1], height + 0.6, ring, angle));
+        }
+      }
+
+      // Add a tapered 3D temple spire (shikhara cone) on top of the temple roof
+      if (isTemple) {
+        const center = getRingCentroid(ring) || (Array.isArray(b.coords) ? [b.coords[1], b.coords[0]] : null);
+        if (center) {
+          const roofTop = height + 0.6;
+          const coneSteps = [
+            { radius: 3.0, bOff: 0.0, hOff: 1.5, color: '#d97706' },
+            { radius: 2.3, bOff: 1.5, hOff: 3.0, color: '#f59e0b' },
+            { radius: 1.7, bOff: 3.0, hOff: 4.5, color: '#fbbf24' },
+            { radius: 1.1, bOff: 4.5, hOff: 6.0, color: '#fcd34d' },
+            { radius: 0.55, bOff: 6.0, hOff: 7.4, color: '#fde68a' },
+            { radius: 0.22, bOff: 7.4, hOff: 8.8, color: '#fef08a' },
+          ];
+          coneSteps.forEach((step) => {
+            spireFeatures.push({
+              type: 'Feature',
+              properties: {
+                base: roofTop + step.bOff,
+                height: roofTop + step.hOff,
+                color: step.color,
+              },
+              geometry: {
+                type: 'Polygon',
+                coordinates: createCirclePolygon(center[0], center[1], step.radius, 12),
+              },
+            });
+          });
+        }
+      }
     }
   });
 
   return {
     buildingsGeoJSON: { type: 'FeatureCollection', features: buildingFeatures },
     groundsGeoJSON: { type: 'FeatureCollection', features: groundFeatures },
+    spiresGeoJSON: { type: 'FeatureCollection', features: spireFeatures },
+    hostelLabelsGeoJSON: { type: 'FeatureCollection', features: hostelLabelFeatures },
   };
 }
 
@@ -304,6 +448,7 @@ const Campus3DView = ({
       pitch: 58,
       bearing: -22,
       antialias: true,
+      attributionControl: false,
       maxBounds: [
         [77.515, 23.243],
         [77.535, 23.260],
@@ -386,6 +531,14 @@ const Campus3DView = ({
             data: { type: 'FeatureCollection', features: [] },
           },
           'campus-grounds-flat': {
+            type: 'geojson',
+            data: { type: 'FeatureCollection', features: [] },
+          },
+          'temple-spires': {
+            type: 'geojson',
+            data: { type: 'FeatureCollection', features: [] },
+          },
+          'hostel-roof-points': {
             type: 'geojson',
             data: { type: 'FeatureCollection', features: [] },
           },
@@ -571,6 +724,31 @@ const Campus3DView = ({
               'fill-extrusion-opacity': 1,
             },
           },
+          // 2a. Diminished bold "H" emblem seated directly at hostel roof elevation
+          {
+            id: 'hostel-roof-labels',
+            type: 'fill-extrusion',
+            source: 'hostel-roof-points',
+            paint: {
+              'fill-extrusion-color': '#ffffff',
+              'fill-extrusion-base': ['get', 'base'],
+              'fill-extrusion-height': ['get', 'height'],
+              'fill-extrusion-opacity': isDark ? 0.25 : 0.38,
+            },
+          },
+          // 2b. Tapered Temple Shikhara Cone on Temple Roofs
+          {
+            id: 'temple-spire-3d',
+            type: 'fill-extrusion',
+            source: 'temple-spires',
+            paint: {
+              'fill-extrusion-color': ['get', 'color'],
+              'fill-extrusion-base': ['get', 'base'],
+              'fill-extrusion-height': ['get', 'height'],
+              'fill-extrusion-vertical-gradient': true,
+              'fill-extrusion-opacity': 1,
+            },
+          },
           // 3. Lightweight Low-Poly 3D Trees
           {
             id: 'trees-3d-trunk',
@@ -649,10 +827,15 @@ const Campus3DView = ({
     const updateCustomBuildings = () => {
       const bSrc = map.getSource('campus-buildings-3d');
       const gSrc = map.getSource('campus-grounds-flat');
+      const sSrc = map.getSource('temple-spires');
+      const hSrc = map.getSource('hostel-roof-points');
       if (!bSrc || !gSrc) return;
-      const { buildingsGeoJSON, groundsGeoJSON } = buildCustomBuildingsGeoJSON(buildings);
+      const { buildingsGeoJSON, groundsGeoJSON, spiresGeoJSON, hostelLabelsGeoJSON } =
+        buildCustomBuildingsGeoJSON(buildings);
       bSrc.setData(buildingsGeoJSON);
       gSrc.setData(groundsGeoJSON);
+      if (sSrc) sSrc.setData(spiresGeoJSON);
+      if (hSrc) hSrc.setData(hostelLabelsGeoJSON);
     };
 
     if (map.isStyleLoaded()) {
@@ -821,15 +1004,6 @@ const Campus3DView = ({
   return (
     <div className={`relative w-full h-full ${isDark ? 'bg-slate-950' : 'bg-slate-100'}`}>
       <div ref={containerRef} className="w-full h-full" />
-      <div
-        className={`pointer-events-none absolute top-20 right-4 z-[900] px-3 py-1.5 rounded-full backdrop-blur-md border text-[10px] font-bold shadow-lg ${
-          isDark
-            ? 'bg-slate-900/80 border-cyan-500/30 text-cyan-300'
-            : 'bg-white/85 border-slate-300 text-slate-700'
-        }`}
-      >
-        3D Mode • Right-drag or two-finger twist to tilt/rotate
-      </div>
 
       {/* Bottom-Right Compass & Zoom Controls */}
       <div className="absolute bottom-20 sm:bottom-6 right-4 z-[900] flex flex-col gap-2">

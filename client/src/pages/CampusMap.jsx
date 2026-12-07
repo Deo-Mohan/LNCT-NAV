@@ -1140,7 +1140,15 @@ const CampusMap = () => {
             showBoundary={showBoundary}
             center={LNCT_CENTER}
             selectedBuilding={selectedBuilding}
-            onSelectBuilding={setSelectedBuilding}
+            onSelectBuilding={(building) => {
+              const eventAtBuilding = (events || []).find(
+                (ev) =>
+                  (ev.venueId && ev.venueId !== '' && ev.venueId === building.id) ||
+                  (ev.venue && ev.venue !== '' && ev.venue === building.name)
+              );
+              setSelectedEvent(eventAtBuilding || null);
+              setSelectedBuilding(building);
+            }}
             isDark={isDark}
             mapLayer={mapLayer}
           />
